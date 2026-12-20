@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -200,6 +201,7 @@ public:
     /// @brief Export the replay to a byte array. Returns an error if the data is invalid.
     [[nodiscard]] Result<std::vector<uint8_t>> exportData() {
         binary_writer stream;
+        stream.data().reserve(256 + inputs.size() * (input_has_extension ? 48 : 3));
 
         stream << "GDR" << version << std::string(InputType::tag)
                 << author << description
@@ -224,53 +226,27 @@ public:
         stream << inputs.size();
 
         // write number of player 1 inputs
-        size_t p1Inputs = std::count_if(inputs.begin(), inputs.end(), [](const InputType& input) { return !input.player2; });
+        size_t p1Inputs = std::ranges::count_if(inputs, [](const InputType& input) { return !input.player2; });
         stream << p1Inputs;
 
-        // save player 1 inputs
-        p = 0;
-        for (const InputType& input : inputs) {
-            if (input.player2) continue;
-
-            uint64_t packed = 0;
-            if (platformer) {
-                packed = InputChunk(input.frame - p, input.button, input.down);
-            } else {
-                packed = InputChunkNP(input.frame - p, input.down);
+        binary_writer inputExtensionStream;
+        for (bool player2 : {false, true}) {
+            p = 0;
+            for (const InputType& input : inputs) {
+                if (input.player2 != player2) continue;
+                if (platformer) {
+                    stream << uint64_t(InputChunk(input.frame - p, input.button, input.down));
+                } else {
+                    stream << uint64_t(InputChunkNP(input.frame - p, input.down));
+                }
+                if constexpr (input_has_extension) {
+                    inputExtensionStream.clear();
+                    input.saveExtension(inputExtensionStream);
+                    stream << inputExtensionStream.size();
+                    stream.write(inputExtensionStream.data().data(), inputExtensionStream.size());
+                }
+                p = input.frame;
             }
-            stream << packed;
-
-            if constexpr (input_has_extension) {
-                binary_writer inputExtensionStream;
-                input.saveExtension(inputExtensionStream);
-                stream << inputExtensionStream.size();
-                stream.write(inputExtensionStream.data().data(), inputExtensionStream.size());
-            }
-
-            p = input.frame;
-        }
-
-        // save player 2 inputs
-        p = 0;
-        for (const InputType& input : inputs) {
-            if (!input.player2) continue;
-
-            uint64_t packed = 0;
-            if (platformer) {
-                packed = InputChunk(input.frame - p, input.button, input.down);
-            } else {
-                packed = InputChunkNP(input.frame - p, input.down);
-            }
-            stream << packed;
-
-            if constexpr (input_has_extension) {
-                binary_writer inputExtensionStream;
-                input.saveExtension(inputExtensionStream);
-                stream << inputExtensionStream.size();
-                stream.write(inputExtensionStream.data().data(), inputExtensionStream.size());
-            }
-
-            p = input.frame;
         }
 
         return Ok(std::move(stream.release()));
@@ -343,6 +319,8 @@ public:
 
         size_t p1Inputs;
         stream >> p1Inputs;
+        const size_t p1Count = p1Inputs;
+        bool framesAscending = true;
 
         p = 0;
         while (!stream.empty()) {
@@ -379,6 +357,7 @@ public:
                 }
             }
 
+            framesAscending &= input.frame >= p;
             r.inputs.push_back(std::move(input));
             p = input.frame;
 
@@ -391,8 +370,13 @@ public:
             }
         }
 
-        // sort inputs because right now p2 inputs are after p1 inputs (we want them to be interleaved)
-        r.sortInputs();
+        // p2 inputs are after p1 inputs so merge them, sort if frames are out of order
+        if (framesAscending) {
+            auto split = r.inputs.begin() + std::min(p1Count, r.inputs.size());
+            std::ranges::inplace_merge(r.inputs, split, {}, &InputType::frame);
+        } else {
+            r.sortInputs();
+        }
 
         return Ok(std::move(r));
     }
